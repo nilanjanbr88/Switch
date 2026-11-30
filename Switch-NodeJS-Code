@@ -1,0 +1,81 @@
+const express = require('express');
+const cors = require('cors');
+const { Pool } = require('pg');
+const app = express();
+app.use(cors()); app.use(express.json());
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+const parserUrl = process.env.PYTHON_SERVICE_URL || 'http://localhost:8000';
+
+async function initDb() {
+  await pool.query(`CREATE TABLE IF NOT EXISTS bills (
+    id BIGSERIAL PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    customer_name TEXT, subtotal NUMERIC(12,2) NOT NULL DEFAULT 0,
+    discount NUMERIC(12,2) NOT NULL DEFAULT 0, total NUMERIC(12,2) NOT NULL DEFAULT 0,
+    voice_transcript TEXT
+  )`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS bill_items (
+    id BIGSERIAL PRIMARY KEY, bill_id BIGINT NOT NULL REFERENCES bills(id) ON DELETE CASCADE,
+    item_name TEXT NOT NULL, quantity NUMERIC(12,3) NOT NULL,
+    unit TEXT NOT NULL DEFAULT 'unit', rate NUMERIC(12,2) NOT NULL,
+    amount NUMERIC(12,2) NOT NULL
+  )`);
+}
+app.get('/health', async (_req,res) => {
+  try { await pool.query('SELECT 1'); res.json({status:'ok', database:'connected'}); }
+  catch(e) { res.status(503).json({error:'database unavailable'}); }
+});
+app.post('/api/parse', async (req,res) => {
+  try {
+    const r = await fetch(`${parserUrl}/parse`, {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({text:req.body.text || ''})});
+    const data = await r.json(); res.status(r.status).json(data);
+  } catch(e) { res.status(502).json({error:'Python parser unavailable', detail:e.message}); }
+});
+app.post('/api/bills', async (req,res) => {
+  const {customer_name=null, items=[], discount=0, voice_transcript=null} = req.body;
+  if (!Array.isArray(items) || items.length === 0) return res.status(400).json({error:'Add at least one bill item'});
+  const clean = items.map(x => {
+    const quantity = Number(x.quantity), rate = Number(x.rate);
+    if (!x.item_name || !Number.isFinite(quantity) || quantity <= 0 || !Number.isFinite(rate) || rate < 0) throw new Error('Each row needs an item name, positive quantity and non-negative rate');
+    return {item_name:String(x.item_name), quantity, unit:String(x.unit || 'unit'), rate, amount:Math.round(quantity*rate*100)/100};
+  });
+  const subtotal = clean.reduce((s,x)=>s+x.amount,0), safeDiscount = Math.max(0, Math.min(Number(discount)||0, subtotal));
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const b = await client.query('INSERT INTO bills(customer_name,subtotal,discount,total,voice_transcript) VALUES($1,$2,$3,$4,$5) RETURNING *', [customer_name,subtotal,safeDiscount,subtotal-safeDiscount,voice_transcript]);
+    for (const x of clean) await client.query('INSERT INTO bill_items(bill_id,item_name,quantity,unit,rate,amount) VALUES($1,$2,$3,$4,$5,$6)', [b.rows[0].id,x.item_name,x.quantity,x.unit,x.rate,x.amount]);
+    await client.query('COMMIT'); res.status(201).json({...b.rows[0],items:clean});
+  } catch(e) { await client.query('ROLLBACK'); res.status(400).json({error:e.message}); }
+  finally { client.release(); }
+});
+app.get('/api/bills/:id', async (req,res) => {
+  const b = await pool.query('SELECT * FROM bills WHERE id=$1',[req.params.id]);
+  if (!b.rowCount) return res.status(404).json({error:'Bill not found'});
+  const items = await pool.query('SELECT item_name,quantity,unit,rate,amount FROM bill_items WHERE bill_id=$1 ORDER BY id',[req.params.id]);
+  res.json({...b.rows[0],items:items.rows});
+});
+const port = process.env.PORT || 3000;
+initDb().then(()=>app.listen(port,'0.0.0.0',()=>console.log(`Switch API listening on ${port}`))).catch(e=>{console.error(e);process.exit(1)});
+
+
+FILE: api-node/package.json
+
+{
+  "name": "switch-grocery-api",
+  "version": "1.0.0",
+  "private": true,
+  "main": "server.js",
+  "scripts": {"start": "node server.js"},
+  "dependencies": {"cors": "^2.8.5", "express": "^4.21.2", "pg": "^8.13.1"}
+}
+
+
+FILE: api-node/Dockerfile
+
+FROM node:20-alpine
+WORKDIR /app
+COPY package*.json ./
+RUN npm install --omit=dev
+COPY . .
+EXPOSE 3000
+CMD ["node", "server.js"]
