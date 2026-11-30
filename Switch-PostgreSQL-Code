@@ -1,0 +1,25 @@
+CREATE TABLE IF NOT EXISTS bills (
+    id BIGSERIAL PRIMARY KEY,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    customer_name TEXT,
+    subtotal NUMERIC(12,2) NOT NULL DEFAULT 0,
+    discount NUMERIC(12,2) NOT NULL DEFAULT 0,
+    total NUMERIC(12,2) NOT NULL DEFAULT 0,
+    voice_transcript TEXT
+);
+
+CREATE TABLE IF NOT EXISTS bill_items (
+    id BIGSERIAL PRIMARY KEY,
+    bill_id BIGINT NOT NULL REFERENCES bills(id) ON DELETE CASCADE,
+    item_name TEXT NOT NULL,
+    quantity NUMERIC(12,3) NOT NULL,
+    unit TEXT NOT NULL DEFAULT 'unit',
+    rate NUMERIC(12,2) NOT NULL,
+    amount NUMERIC(12,2) NOT NULL
+);
+
+-- Database connection settings used by docker-compose.yml:
+-- Database: switchdb
+-- User: switchuser
+-- Password: switchpass
+-- Host port: 5432
