@@ -1,0 +1,61 @@
+from fastapi import FastAPI
+from pydantic import BaseModel, Field
+from typing import Optional
+import re
+
+app = FastAPI(title="Switch Bill Parser", version="1.0.0")
+
+class Transcript(BaseModel):
+    text: str = Field(min_length=1)
+
+# Lightweight starter parser. The user can always correct the parsed row in the app.
+NUMBER = r"\d+(?:\.\d+)?"
+
+def parse_line(line: str):
+    s = line.strip().replace(",", " ")
+    # Supports: item 2 kg rate 60 / item 2 kg 60 rupees per kg / item quantity 2 rate 60
+    patterns = [
+        rf"^(?P<name>.+?)\s+(?P<qty>{NUMBER})\s*(?P<unit>kg| किलो|kilo|litre|liter|l|packet|packets|pcs|piece|pieces)?\s+(?:rate\s*)?(?P<rate>{NUMBER})\s*(?:rupees?|rs\.?|₹)?$",
+        rf"^(?P<name>.+?)\s+quantity\s*(?P<qty>{NUMBER})\s+rate\s*(?P<rate>{NUMBER})$",
+    ]
+    for pattern in patterns:
+        m = re.match(pattern, s, re.IGNORECASE)
+        if m:
+            d = m.groupdict()
+            qty, rate = float(d['qty']), float(d['rate'])
+            return {"item_name": d['name'].strip(), "quantity": qty,
+                    "unit": (d.get('unit') or "unit").strip(), "rate": rate,
+                    "amount": round(qty * rate, 2)}
+    return None
+
+@app.get('/health')
+def health():
+    return {"status": "ok", "service": "switch-python-parser"}
+
+@app.post('/parse')
+def parse(data: Transcript):
+    # Accept one spoken line per item. Hindi speech transcripts may be edited manually
+    # if the device speech engine returns words/numbers in an unexpected form.
+    lines = [x.strip() for x in re.split(r"\n|;| and | तथा | aur ", data.text, flags=re.IGNORECASE) if x.strip()]
+    items, unparsed = [], []
+    for line in lines:
+        row = parse_line(line)
+        (items if row else unparsed).append(row if row else line)
+    return {"items": items, "unparsed": unparsed}
+
+
+FILE: service-python/requirements.txt
+
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+pydantic==2.10.4
+
+
+FILE: service-python/Dockerfile
+
+FROM python:3.12-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
